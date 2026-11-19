@@ -1,0 +1,22 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run Tongji extension (dev host)",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": [
+        "--extensionDevelopmentPath=${workspaceFolder}",
+        "--disable-extension=yurilzh.tongji-copilot"
+      ],
+      "sourceMaps": false
+    },
+    {
+      "name": "Run Tongji extension (isolated dev host)",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}", "--disable-extensions"],
+      "sourceMaps": false
+    }
+  ]
+}
