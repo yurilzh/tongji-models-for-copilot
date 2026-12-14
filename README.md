@@ -9,7 +9,7 @@
 - 自动从 `GET /v1/models` 拉取当前套餐可用的对话模型（不在套餐内的模型会自动隐藏）
 - 流式输出、深度思考（`reasoning` / `reasoning_content`）内容展示、用量上报
 - 工具调用（function calling），可用于 Copilot 的 Agent / 编辑模式
-- 图像多模态输入
+- 图像多模态输入：聊天中粘贴的图片，以及工具返回的图片（如 Copilot 的 `view` 读取图片）都会以 `image_url` 发给模型。图片无论以数据块、字节数组、还是 base64 文本（含 JSON 结构 / data URL）的形式出现在工具结果或普通消息里，都会被识别并还原成真正的图像内容。排查方法见下文「图像输入排查」
 - 每个模型独立的**思考深度**选择器，对应平台统一的 `reasoning_effort` 参数
 - 网络自适应：优先走服务端内网地址，失败时回退系统 DNS
 
@@ -65,6 +65,30 @@
 | Kimi-K3                         | low / high / max                  | high   |
 
 在模型选择器里点击模型名右侧的齿轮即可切换。
+
+## 图像输入排查
+
+用 `view` 工具读图时，如果模型仍然回答"图片是 base64，我看不到"，打开输出面板的 **Tongji** 频道按顺序看两行日志：
+
+| 日志 | 含义 |
+| ---- | ---- |
+| `incoming (N): user[LanguageModelTextPart] ...` | 宿主实际交给扩展的消息结构。出现 `LanguageModelToolResultPart` 说明走工具结果；只有 `LanguageModelTextPart` 说明图片被降级成了正文文本 |
+| `image sources: ... \| image messages: 1` | 图片被识别出来了。`image messages: 0` 或没有这一行 = 没识别到 |
+
+`image sources` 里会写明来源：`image(image/png)`（数据块）、`image(in text: image/png)`（JSON / data URL 文本）、`image(in user text: ...)`（普通消息正文）。
+
+如果看到 `unrecognised base64 blob (N chars, starts "…")`，说明存在扩展还没覆盖的载荷形态，把这行发出来即可定位。
+
+### 关于 `400 cannot identify image file` / `400 image file is truncated`
+
+这两个错误来自平台侧的图片解码，说明扩展发出去的 `image_url` 里不是完整的图片字节。0.1.4 起：
+
+- 按文件头识别真实格式，必要时解开一层嵌套编码（宿主偶尔会把 base64 文本再包一层字节数组）
+- 校验图片完整性，截断或无法解码的图片**不会发送**，而是替换成 `[image omitted: ... not a decodable image]` 文本
+
+这一点很关键：平台遇到坏图会让**整个请求**返回 400，而历史消息里的坏图会让该对话持续失败。宁可丢一张图，也不能让对话卡死。
+
+> 图片过小或过于细密时（例如 300×300 的 5×5 格子，整张图只占约 184 个视觉 token），模型可能读不准细节。把图放大到长边 1000px 以上通常能明显改善——实测 900×900 的 3×3 格子可完全读对。
 
 ## 说明
 

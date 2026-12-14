@@ -3,5 +3,6 @@
 .gitignore
 *.vsix
 build.ps1
+test/**
 node_modules/**
 package-lock.json
