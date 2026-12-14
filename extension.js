@@ -67,6 +67,14 @@ const NON_CHAT_PATTERN = /embedding|rerank|reranker|tts|asr|whisper|sensevoice|c
 
 let logChannel;
 
+function extensionVersion() {
+  try {
+    return require(path.join(__dirname, 'package.json')).version;
+  } catch {
+    return 'unknown';
+  }
+}
+
 function log(message, error) {
   const line = `[${new Date().toISOString()}] ${message}`;
   if (error) {
@@ -294,17 +302,239 @@ function isInstance(value, ctorName) {
   return typeof ctor === 'function' && value instanceof ctor;
 }
 
-function textOfToolResultPart(part) {
-  const raw = part.content ?? part.parts ?? [];
+const IMAGE_MIME = /^image\/[a-z0-9.+-]+$/i;
+const BASE64_BODY = /^[A-Za-z0-9+/=\s]+$/;
+const MIN_BASE64_LENGTH = 16;
+
+/**
+ * Image payloads reach the extension as JSON text in several shapes, e.g.
+ *   {"mimeType":"image/png","data":"iVBOR..."}
+ *   {"mimeType":"image/png","size":1234,"data":"iVBOR..."}
+ *   {"name":"view","response":{"images":[{"mimeType":"image/png","size":1,"data":"..."}]}}
+ * so the patterns allow other keys between `mimeType` and `data`, in either order,
+ * while `[^{}]` keeps a match inside a single JSON object.
+ */
+const IMAGE_JSON_PATTERNS = [
+  /\{[^{}]*"mimeType"\s*:\s*"(image\/[a-z0-9.+-]+)"[^{}]*?"data"\s*:\s*"([A-Za-z0-9+/=\s]*)"[^{}]*\}/gi,
+  /\{[^{}]*"data"\s*:\s*"([A-Za-z0-9+/=\s]*)"[^{}]*?"mimeType"\s*:\s*"(image\/[a-z0-9.+-]+)"[^{}]*\}/gi,
+];
+const IMAGE_DATA_URL = /data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)/gi;
+// The host may cut a long payload before it reaches us; say so instead of leaving
+// the model with a wall of half a base64 string it cannot use. Applied after the
+// complete patterns above, so only unparsable leftovers match.
+const TRUNCATED_IMAGE = /"mimeType"\s*:\s*"(image\/[a-z0-9.+-]+)"[^{}]*?"data"\s*:\s*"([A-Za-z0-9+/=]{200,})/i;
+const LEFTOVER_BASE64 = /[A-Za-z0-9+/]{300,}={0,2}/;
+
+function bytesOf(value) {
+  if (Buffer.isBuffer(value)) {
+    return Buffer.from(value);
+  }
+  // `ArrayBuffer.isView` also recognises typed arrays from another realm, where
+  // `instanceof Uint8Array` silently fails.
+  if (ArrayBuffer.isView(value)) {
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (Array.isArray(value) && value.every((entry) => typeof entry === 'number')) {
+    return Buffer.from(value);
+  }
+  // A JSON round-trip turns the bytes into {"0":137,"1":80,...}.
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value);
+    if (keys.length > 0 && keys.every((key) => /^\d+$/.test(key) && typeof value[key] === 'number')) {
+      return Buffer.from(keys.sort((a, b) => Number(a) - Number(b)).map((key) => value[key]));
+    }
+  }
+  return undefined;
+}
+
+const IMAGE_SIGNATURES = [
+  { mimeType: 'image/png', test: (b) => b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 },
+  { mimeType: 'image/jpeg', test: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { mimeType: 'image/gif', test: (b) => b.length > 6 && b.slice(0, 4).toString('latin1') === 'GIF8' },
+  { mimeType: 'image/bmp', test: (b) => b.length > 2 && b[0] === 0x42 && b[1] === 0x4d },
+  {
+    mimeType: 'image/webp',
+    test: (b) => b.length > 12 && b.slice(0, 4).toString('latin1') === 'RIFF' && b.slice(8, 12).toString('latin1') === 'WEBP',
+  },
+];
+
+/** Detect the real format from the bytes; the declared mime type is not trusted. */
+function sniffImageType(bytes) {
+  const match = IMAGE_SIGNATURES.find((signature) => signature.test(bytes));
+  return match?.mimeType;
+}
+
+/**
+ * A truncated payload still starts with a valid header, and the platform answers
+ * 400 "image file is truncated", which fails the whole request. Check the trailer
+ * so incomplete images are dropped instead.
+ */
+function isCompleteImage(bytes, mimeType) {
+  const tail = (length) => bytes.slice(Math.max(0, bytes.length - length));
+  switch (mimeType) {
+    case 'image/png':
+      return tail(8).toString('latin1').includes('IEND');
+    case 'image/jpeg':
+      return bytes.length > 4 && bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9;
+    case 'image/gif':
+      return bytes[bytes.length - 1] === 0x3b;
+    case 'image/bmp': {
+      const declared = bytes.length > 6 ? bytes.readUInt32LE(2) : -1;
+      return declared === bytes.length;
+    }
+    case 'image/webp': {
+      const declared = bytes.length > 8 ? bytes.readUInt32LE(4) + 8 : -1;
+      return declared === bytes.length;
+    }
+    default:
+      return true;
+  }
+}
+
+function looksLikeBase64Text(bytes) {
+  if (bytes.length < MIN_BASE64_LENGTH) {
+    return false;
+  }
+  const text = bytes.toString('latin1');
+  return BASE64_BODY.test(text);
+}
+
+/**
+ * Turns a candidate payload into real image bytes. The host sometimes hands over
+ * base64 *text* wrapped in a byte array (or a second base64 layer), which the
+ * platform rejects with "cannot identify image file" and which fails the whole
+ * request, so anything that is not a recognisable image is dropped here.
+ */
+function normalizeImage(mimeType, rawBase64) {
+  const base64 = String(rawBase64 || '').replace(/\s+/g, '');
+  if (base64.length < MIN_BASE64_LENGTH) {
+    return undefined;
+  }
+  let bytes;
+  try {
+    bytes = Buffer.from(base64, 'base64');
+  } catch {
+    return undefined;
+  }
+  if (bytes.length === 0) {
+    return undefined;
+  }
+
+  let detected = sniffImageType(bytes);
+  if (!detected && looksLikeBase64Text(bytes)) {
+    const inner = Buffer.from(bytes.toString('latin1').replace(/\s+/g, ''), 'base64');
+    const innerType = sniffImageType(inner);
+    if (innerType) {
+      detected = innerType;
+      bytes = inner;
+    }
+  }
+  if (!detected) {
+    return undefined;
+  }
+  if (!isCompleteImage(bytes, detected)) {
+    return undefined;
+  }
+  return { mimeType: detected, base64: bytes.toString('base64') };
+}
+
+function imageFromValue(value) {
+  if (!value || typeof value !== 'object') {
+    return undefined;
+  }
+  const mimeType = typeof value.mimeType === 'string' ? value.mimeType.trim() : '';
+  if (!IMAGE_MIME.test(mimeType)) {
+    return undefined;
+  }
+  const data = value.data;
+  const bytes = bytesOf(data);
+  if (bytes) {
+    return normalizeImage(mimeType, bytes.toString('base64'));
+  }
+  if (typeof data === 'string' && BASE64_BODY.test(data)) {
+    return normalizeImage(mimeType, data);
+  }
+  return undefined;
+}
+
+function imageBytes(base64) {
+  return Math.floor((base64.length * 3) / 4);
+}
+
+function imagePlaceholder(mimeType, base64, model) {
+  if (model.vision) {
+    return undefined;
+  }
+  return `[image omitted: ${mimeType}, ${imageBytes(base64)} bytes — the selected model does not accept image input]`;
+}
+
+/** Pull base64 images out of text so they can be re-sent as real image content. */
+function extractTextImages(text, model) {
+  const images = [];
+  const replace = (mimeType, rawBase64) => {
+    const image = normalizeImage(mimeType, rawBase64);
+    if (!image) {
+      return `[image omitted: ${mimeType} payload is not a decodable image]`;
+    }
+    const placeholder = imagePlaceholder(image.mimeType, image.base64, model);
+    if (placeholder) {
+      return placeholder;
+    }
+    images.push(image);
+    return `[image: ${image.mimeType}, ${imageBytes(image.base64)} bytes]`;
+  };
+
+  let cleaned = text;
+  for (const pattern of IMAGE_JSON_PATTERNS) {
+    cleaned = cleaned.replace(pattern, (match, first, second) =>
+      IMAGE_MIME.test(first) ? replace(first, second) : replace(second, first)
+    );
+  }
+  cleaned = cleaned.replace(IMAGE_DATA_URL, (match, mimeType, base64) => replace(mimeType, base64));
+  cleaned = cleaned.replace(TRUNCATED_IMAGE, (match, mimeType, base64) =>
+    `[image truncated by the host: ${mimeType}, at least ${imageBytes(base64)} bytes — read the file again with view]`
+  );
+  return { text: cleaned, images };
+}
+
+/**
+ * Splits a tool result into text and images. Images have to be lifted out of the
+ * result: the OpenAI `tool` message schema is text-only, so a data part would
+ * otherwise reach the model as a wall of base64 instead of a picture.
+ */
+function toolResultContent(part, model) {
+  const content = part.content ?? part.parts ?? [];
+  const raw = typeof content === 'string' ? [content] : content;
   const chunks = [];
+  const images = [];
+  const kinds = [];
   for (const item of raw) {
+    const image = imageFromValue(item);
     if (typeof item === 'string') {
       chunks.push(item);
+      kinds.push('string');
+    } else if (image) {
+      const placeholder = imagePlaceholder(image.mimeType, image.base64, model);
+      if (placeholder) {
+        chunks.push(placeholder);
+      } else {
+        images.push(image);
+      }
+      kinds.push(`image(${image.mimeType})`);
+    } else if (item && typeof item === 'object' && typeof item.mimeType === 'string') {
+      const label = /^image\//i.test(item.mimeType)
+        ? `[image omitted: ${item.mimeType} payload is not a decodable image]`
+        : `[binary ${item.mimeType || 'data'} omitted]`;
+      chunks.push(label);
+      kinds.push(`binary(${item.mimeType})`);
     } else if (typeof item?.value === 'string') {
       chunks.push(item.value);
+      kinds.push(item?.constructor?.name ?? 'value');
     } else if (typeof item?.text === 'string') {
       chunks.push(item.text);
+      kinds.push(item?.constructor?.name ?? 'text');
     } else if (item !== undefined) {
+      kinds.push(item?.constructor?.name ?? typeof item);
       try {
         chunks.push(JSON.stringify(item));
       } catch {
@@ -312,18 +542,34 @@ function textOfToolResultPart(part) {
       }
     }
   }
-  return chunks.join('\n');
+
+  const extracted = extractTextImages(chunks.join('\n'), model);
+  images.push(...extracted.images);
+  if (extracted.images.length > 0) {
+    kinds.push(`image(in text: ${extracted.images.map((image) => image.mimeType).join(', ')})`);
+  }
+  return { text: extracted.text, images, kinds };
 }
 
-function imageDataUrl(part) {
-  if (isInstance(part, 'LanguageModelDataPart') && /^image\//.test(part.mimeType || '')) {
-    return `data:${part.mimeType};base64,${Buffer.from(part.data).toString('base64')}`;
+function partShape(part) {
+  if (typeof part === 'string') {
+    return 'string';
   }
-  return undefined;
+  if (!part || typeof part !== 'object') {
+    return typeof part;
+  }
+  const name = part.constructor?.name;
+  const mimeType = typeof part.mimeType === 'string' ? part.mimeType : undefined;
+  if (name && name !== 'Object') {
+    return mimeType ? `${name}(${mimeType})` : name;
+  }
+  return mimeType ? `{${mimeType}}` : 'object';
 }
 
 function convertMessages(messages, model) {
   const result = [];
+  const toolKinds = [];
+  const messageShapes = [];
   for (const message of messages) {
     const role = roleName(message.role);
     let text = '';
@@ -331,8 +577,10 @@ function convertMessages(messages, model) {
     const images = [];
     const toolCalls = [];
     const toolResults = [];
+    const shapes = [];
 
     for (const part of message.content ?? []) {
+      shapes.push(partShape(part));
       if (isInstance(part, 'LanguageModelTextPart')) {
         text += part.value;
       } else if (isInstance(part, 'LanguageModelToolCallPart')) {
@@ -342,16 +590,43 @@ function convertMessages(messages, model) {
           function: { name: part.name, arguments: JSON.stringify(part.input ?? {}) },
         });
       } else if (isInstance(part, 'LanguageModelToolResultPart')) {
-        toolResults.push({ callId: part.callId, content: textOfToolResultPart(part) });
+        const converted = toolResultContent(part, model);
+        toolResults.push({ callId: part.callId, text: converted.text, images: converted.images });
+        toolKinds.push(...converted.kinds);
       } else if (isInstance(part, 'LanguageModelThinkingPart')) {
         const value = part.value;
         reasoning += Array.isArray(value) ? value.join('') : String(value ?? '');
-      } else if (model.vision) {
-        const url = imageDataUrl(part);
-        if (url) {
-          images.push(url);
+      } else {
+        const image = imageFromValue(part);
+        if (image) {
+          const placeholder = imagePlaceholder(image.mimeType, image.base64, model);
+          if (placeholder) {
+            text += placeholder;
+          } else {
+            images.push(`data:${image.mimeType};base64,${image.base64}`);
+          }
         }
       }
+    }
+
+    // Base64 images also arrive as plain message text (Copilot serialises tool
+    // results that way in some paths), so every text is scanned, not just tool results.
+    const fromText = extractTextImages(text, model);
+    text = fromText.text;
+    if (role !== 'assistant') {
+      for (const image of fromText.images) {
+        images.push(`data:${image.mimeType};base64,${image.base64}`);
+      }
+    }
+    if (fromText.images.length > 0) {
+      toolKinds.push(`image(in ${role} text: ${fromText.images.map((image) => image.mimeType).join(', ')})`);
+    }
+    const leftover = LEFTOVER_BASE64.exec(text);
+    if (leftover) {
+      log(`unrecognised base64 blob (${leftover[0].length} chars, starts "${leftover[0].slice(0, 48)}…")`);
+    }
+    if (shapes.length > 0) {
+      messageShapes.push(`${role}[${shapes.join(',')}]`);
     }
 
     if (role === 'assistant') {
@@ -381,9 +656,34 @@ function convertMessages(messages, model) {
       result.push({ role: 'user', content: text });
     }
 
+    const toolImages = [];
     for (const toolResult of toolResults) {
-      result.push({ role: 'tool', tool_call_id: toolResult.callId, content: toolResult.content || '(empty)' });
+      result.push({ role: 'tool', tool_call_id: toolResult.callId, content: toolResult.text || '(empty)' });
+      for (const image of toolResult.images) {
+        toolImages.push({
+          callId: toolResult.callId,
+          url: `data:${image.mimeType};base64,${image.base64}`,
+        });
+      }
     }
+    // Tool messages cannot carry images, so re-attach them as a follow-up user message.
+    if (toolImages.length > 0) {
+      const callIds = [...new Set(toolImages.map((image) => image.callId))];
+      result.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: `Image(s) returned by tool call ${callIds.join(', ')}:` },
+          ...toolImages.map((image) => ({ type: 'image_url', image_url: { url: image.url } })),
+        ],
+      });
+    }
+  }
+
+  const shown = messageShapes.slice(0, 60).join(' ');
+  log(`incoming (${messageShapes.length}): ${shown}${messageShapes.length > 60 ? ' …' : ''}`);
+  if (toolKinds.length > 0) {
+    const imageMessages = result.filter((message) => Array.isArray(message.content)).length;
+    log(`image sources: ${toolKinds.join(' | ')} | image messages: ${imageMessages}`);
   }
   return result;
 }
@@ -543,6 +843,7 @@ class TongjiProvider {
 
   async provideTokenCount(modelInfo, text) {
     let value = '';
+    let images = 0;
     if (typeof text === 'string') {
       value = text;
     } else {
@@ -550,11 +851,18 @@ class TongjiProvider {
         if (isInstance(part, 'LanguageModelTextPart')) {
           value += part.value;
         } else if (isInstance(part, 'LanguageModelToolResultPart')) {
-          value += textOfToolResultPart(part);
+          const converted = toolResultContent(part, { vision: true });
+          value += converted.text;
+          images += converted.images.length;
+        } else if (imageFromValue(part)) {
+          images += 1;
         }
       }
     }
-    return Math.max(1, Math.ceil(value.length / 3.5));
+    const extracted = extractTextImages(value, { vision: true });
+    images += extracted.images.length;
+    // Base64 is stripped above; bill each image as a flat estimate instead.
+    return Math.max(1, Math.ceil(extracted.text.length / 3.5) + images * 800);
   }
 }
 
@@ -854,7 +1162,9 @@ function activate(context) {
     })
   );
 
-  log(`activated (baseUrl=${getBaseUrl()}, internal=${getInternalAddress() || 'dns'})`);
+  log(
+    `activated v${extensionVersion()} (baseUrl=${getBaseUrl()}, internal=${getInternalAddress() || 'dns'})`
+  );
 
   // Make the models discoverable even when Copilot Chat is still starting up.
   Promise.resolve(vscode.extensions?.getExtension('github.copilot-chat')?.activate())

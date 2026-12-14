@@ -2,7 +2,7 @@
   "name": "tongji-copilot",
   "displayName": "Tongji Models for Copilot Chat",
   "description": "把同济大学人工智能服务平台（agi.tongji.edu.cn）的模型接入 Copilot Chat，新增 Tongji 模型组（BYOK / OpenAI 兼容）。",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "yurilzh",
   "license": "MIT",
   "repository": {
@@ -32,6 +32,9 @@
     "Chat"
   ],
   "main": "./extension.js",
+  "scripts": {
+    "test": "node test/convert.test.js"
+  },
   "activationEvents": [
     "onStartupFinished"
   ],
